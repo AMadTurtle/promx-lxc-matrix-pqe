@@ -110,7 +110,15 @@ CREATE_ARGS=(
 
 c_info "Creating LXC $CTID ($CT_HOSTNAME)..."
 pct create "${CREATE_ARGS[@]}"
-pct start "$CTID"
+if ! pct start "$CTID"; then
+  echo
+  c_info "Container failed to start. Debug output (relevant lines):"
+  pct start "$CTID" --debug 2>&1 | grep -iE 'error|fail|denied|unsupported|apparmor|permission' | tail -n 40 || true
+  echo
+  echo "    Storage used: $ROOTFS_STORAGE ($(pvesm status -storage "$ROOTFS_STORAGE" | awk 'NR==2{print $2}'))"
+  echo "    Clean up with: pct destroy $CTID --purge"
+  die "LXC start failed (see lines above)."
+fi
 
 c_info "Waiting for network inside the container..."
 for ((t=0; t<WAIT_SECS; t+=5)); do
