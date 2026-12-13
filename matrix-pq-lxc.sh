@@ -36,7 +36,8 @@ BRIDGE="${BRIDGE:-vmbr0}"
 IP="${IP:-dhcp}"                        # dhcp, or CIDR e.g. 192.168.1.50/24
 GATEWAY="${GATEWAY:-}"                  # required if IP is static
 TEMPLATE_STORAGE="${TEMPLATE_STORAGE:-local}"
-ROOTFS_STORAGE="${ROOTFS_STORAGE:-local-lvm}"
+ROOTFS_STORAGE="${ROOTFS_STORAGE:-}"    # empty = ask interactively
+WAIT_SECS="${WAIT_SECS:-600}"           # max wait for CT network and Synapse startup
 SSH_PUBKEY_FILE="${SSH_PUBKEY_FILE:-}"  # optional: path to authorized_keys to inject
 
 # ---------------------------- helpers ----------------------------------------
@@ -56,6 +57,29 @@ if [[ "$IP" != dhcp && -z "$GATEWAY" ]]; then
   die "Static IP needs GATEWAY too."
 fi
 pct status "$CTID" &>/dev/null && die "CTID $CTID already exists."
+
+# ---------------------------- pick install drive -----------------------------
+if [[ -z "$ROOTFS_STORAGE" ]]; then
+  mapfile -t STORES < <(pvesm status -content rootdir 2>/dev/null | awk 'NR>1 && $3=="active" {print $1}')
+  [[ ${#STORES[@]} -gt 0 ]] || die "No active storage that can hold container disks."
+  echo
+  echo "Which drive/storage should the container be installed to?"
+  printf '  %-4s %-20s %-10s %12s\n' "#" "STORAGE" "TYPE" "FREE"
+  for i in "${!STORES[@]}"; do
+    read -r _ TYPE _ _ _ AVAIL _ < <(pvesm status -storage "${STORES[$i]}" | awk 'NR==2')
+    printf '  %-4s %-20s %-10s %9.1f GiB\n' "$((i+1))" "${STORES[$i]}" "$TYPE" "$(awk -v k="$AVAIL" 'BEGIN{print k/1048576}')"
+  done
+  while :; do
+    read -rp "Select [1-${#STORES[@]}]: " CHOICE
+    if [[ "$CHOICE" =~ ^[0-9]+$ ]] && (( CHOICE >= 1 && CHOICE <= ${#STORES[@]} )); then
+      ROOTFS_STORAGE="${STORES[$((CHOICE-1))]}"
+      break
+    fi
+    echo "Invalid choice."
+  done
+fi
+pvesm status -storage "$ROOTFS_STORAGE" &>/dev/null || die "Storage '$ROOTFS_STORAGE' not found."
+c_ok "Installing to storage: $ROOTFS_STORAGE (${DISK_GB} GB)"
 
 # ---------------------------- template ---------------------------------------
 c_info "Updating template list..."
@@ -89,9 +113,10 @@ pct create "${CREATE_ARGS[@]}"
 pct start "$CTID"
 
 c_info "Waiting for network inside the container..."
-for _ in $(seq 1 60); do
+for ((t=0; t<WAIT_SECS; t+=5)); do
   pct exec "$CTID" -- getent hosts deb.debian.org &>/dev/null && break
-  sleep 2
+  (( t % 30 == 0 )) && echo "    ...still waiting (${t}s / ${WAIT_SECS}s)"
+  sleep 5
 done
 pct exec "$CTID" -- getent hosts deb.debian.org &>/dev/null || die "Container has no network/DNS."
 
@@ -106,6 +131,7 @@ LE_EMAIL='${LE_EMAIL}'
 TLS_MODE='${TLS_MODE}'
 PQ_STRICT='${PQ_STRICT}'
 ADMIN_USER='${ADMIN_USER}'
+WAIT_SECS='${WAIT_SECS}'
 EOF
 
 cat >"$INNER_FILE" <<'INNER'
@@ -310,9 +336,10 @@ systemctl reload nginx
 # --- start Synapse and create admin -----------------------------------------
 log "Starting Synapse..."
 systemctl enable --now matrix-synapse
-for _ in $(seq 1 60); do
+for ((t=0; t<WAIT_SECS; t+=5)); do
   curl -fs http://127.0.0.1:8008/health >/dev/null && break
-  sleep 2
+  (( t % 30 == 0 )) && echo "    ...Synapse still starting (${t}s / ${WAIT_SECS}s)"
+  sleep 5
 done
 curl -fs http://127.0.0.1:8008/health >/dev/null || { journalctl -u matrix-synapse -n 50 --no-pager; exit 1; }
 
